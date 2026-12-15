@@ -24,6 +24,10 @@ class Config:
     def ready(self):
         return not self.missing
 
+    @property
+    def public(self):
+        return self.mode == "direct"
+
 
 def read_config(env):
     token = next((
@@ -32,18 +36,19 @@ def read_config(env):
     ), "")
     if not TOKEN_PATTERN.fullmatch(token):
         raise ValueError("Укажите токен в поле BotHost или в переменной BOT_TOKEN.")
-    mode = env.get("MIROVA_MODE", "business").strip()
+    mode = env.get("MIROVA_MODE", "direct").strip()
     if mode not in ("business", "direct"):
         raise ValueError("MIROVA_MODE должен быть business или direct.")
 
     id_values = {}
     missing = []
-    fields = ("MIROVA_TESTER_IDS", "MIROVA_ADMIN_ID", "MIROVA_BUSINESS_OWNER_ID")
+    fields = ("MIROVA_ADMIN_ID",)
+    if mode == "business":
+        fields += ("MIROVA_TESTER_IDS", "MIROVA_BUSINESS_OWNER_ID")
     for field in fields:
         raw = env.get(field, "").strip()
         if not raw:
-            if field != "MIROVA_BUSINESS_OWNER_ID" or mode == "business":
-                missing.append(field)
+            missing.append(field)
             id_values[field] = []
             continue
         values = [value.strip() for value in raw.split(",")]
@@ -54,12 +59,13 @@ def read_config(env):
         id_values[field] = [int(value) for value in values]
 
     data_dir = Path(env.get("DATA_DIR") or ("/app/data" if env.get("BOT_ID") else ROOT / "data"))
-    database = Path(env.get("MIROVA_STATE_FILE") or data_dir / f"mirova-{mode}.json")
+    state_name = "mirova-direct-public.json" if mode == "direct" else "mirova-business.json"
+    database = Path(env.get("MIROVA_STATE_FILE") or data_dir / state_name)
     return token, Config(
         mode=mode, database=database,
-        tester_ids=frozenset(id_values["MIROVA_TESTER_IDS"]),
+        tester_ids=frozenset(id_values.get("MIROVA_TESTER_IDS", [])),
         admin_id=next(iter(id_values["MIROVA_ADMIN_ID"]), None),
-        business_owner=next(iter(id_values["MIROVA_BUSINESS_OWNER_ID"]), None),
+        business_owner=next(iter(id_values.get("MIROVA_BUSINESS_OWNER_ID", [])), None),
         missing=tuple(missing),
     )
 

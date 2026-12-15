@@ -190,20 +190,31 @@ class Bot:
     def apply_input(self, key, chat, user, connection_id, **input_data):
         chats = self.state["chats"]
         pending = self.state["pending"]
+        first_delivery = len(pending)
         current = chats.get(key)
+        if current and bool(current.get("public")) != self.config.public:
+            current = None
         now = self.now()
-        result = advance(current["state"] if current else None, demo_slots(now), **input_data)
+        slots = [] if self.config.public else demo_slots(now)
+        result = advance(
+            current["state"] if current else None, slots, public=self.config.public,
+            has_username=bool(user.get("username")), **input_data,
+        )
         if result is None:
             return False
 
         nonce = secrets.token_urlsafe(6)
-        chats[key] = {"chat": chat, "businessId": connection_id, "nonce": nonce, "state": result["state"]}
+        chats[key] = {
+            "chat": chat, "businessId": connection_id, "nonce": nonce,
+            "state": result["state"], "public": self.config.public,
+        }
         if result["event"]:
             event = dict(result["event"], chat=chat, at=now.isoformat())
             self.state["events"].append(event)
             username = user.get("username")
             dialog = f"@{username} (ID {chat})" if username else f"ID {chat}"
-            parts = ["mirova.studio · тестовая заявка", f"Диалог — {dialog}", event_text(event), event.get("receipt")]
+            title = "mirova.studio · новая заявка" if self.config.public else "mirova.studio · тестовая заявка"
+            parts = [title, f"Диалог — {dialog}", event_text(event), event.get("receipt")]
             notification = {"chat_id": self.config.admin_id, "text": "\n".join(filter(None, parts))}
             if username:
                 notification["reply_markup"] = {
@@ -219,7 +230,7 @@ class Bot:
         if media.get("after"):
             pending.append(photo_delivery(address, media["after"], media["album_title"]))
         text = media.get("prompt", result["text"])
-        if not current:
+        if not current and not self.config.public:
             text += "\n\nТестовый режим. Используйте вымышленные данные."
         message = dict(address, text=text, link_preview_options={"is_disabled": True})
         if result["choices"]:
@@ -228,6 +239,8 @@ class Bot:
                 for action, label, *_ in result["choices"]
             ]}
         pending.append(message)
+        for delivery in pending[first_delivery:]:
+            delivery["public"] = self.config.public
         return True
 
     def handle_message(self, message):
@@ -246,12 +259,10 @@ class Bot:
             return
         if not self.config.ready:
             return
-        if not connection and chat == self.config.admin_id and text == "/start" and (
-            self.config.mode == "business" or chat not in self.config.tester_ids
-        ):
+        if not connection and chat == self.config.admin_id and text == "/start" and not self.config.public:
             pending.append({"chat_id": chat, "text": "Уведомления mirova.studio будут приходить сюда."})
             return
-        if chat not in self.config.tester_ids:
+        if not self.config.public and chat not in self.config.tester_ids:
             return
         if bool(connection) != (self.config.mode == "business"):
             return
@@ -260,11 +271,15 @@ class Bot:
         key = f"{connection or 'direct'}:{chat}"
         if text == "/reset":
             self.state["chats"].pop(key, None)
+            dialog = "Диалог" if self.config.public else "Тестовый диалог"
             pending.append({
                 "chat_id": chat, "business_connection_id": connection,
-                "text": "Тестовый диалог сброшен. Напишите любое сообщение, чтобы начать заново.",
+                "text": f"{dialog} сброшен. Напишите любое сообщение, чтобы начать заново.",
+                "public": self.config.public,
             })
             return
+        if self.config.public and text == "/start":
+            self.state["chats"].pop(key, None)
         self.apply_input(key, chat, user, connection, text=text[:500], receipt=receipt_type(message))
 
     def handle_callback(self, query):
@@ -272,12 +287,16 @@ class Bot:
         message = query.get("message") or {}
         chat = (message.get("chat") or {}).get("id")
         user = query["from"]
-        if not self.config.ready or not match or chat != user["id"] or chat not in self.config.tester_ids:
+        if not self.config.ready or not match or chat is None or chat != user["id"]:
+            return False
+        if not self.config.public and chat not in self.config.tester_ids:
             return False
 
         nonce, action = match.groups()
         for key, chat_data in self.state["chats"].items():
             if chat_data["chat"] != chat or chat_data["nonce"] != nonce:
+                continue
+            if bool(chat_data.get("public")) != self.config.public:
                 continue
             connection = chat_data.get("businessId")
             if self.config.mode == "business":
@@ -326,11 +345,13 @@ class Bot:
         for delivery in list(pending):
             if not self.config.ready and not delivery.get("setup"):
                 continue
+            if not delivery.get("setup") and bool(delivery.get("public")) != self.config.public:
+                continue
             if delivery.get("retryAt", 0) > time.time():
                 continue
             params = delivery.get("params")
             if params is None:
-                params = {key: value for key, value in delivery.items() if key not in ("retryAt", "setup")}
+                params = {key: value for key, value in delivery.items() if key not in ("retryAt", "setup", "public")}
             try:
                 self.api(delivery.get("method", "sendMessage"), params, delivery.get("files", ()))
             except TelegramError as error:
@@ -359,6 +380,8 @@ class Bot:
         LOG.info("Telegram подтвердил подключение @%s. Режим %s.", bot["username"], self.config.mode)
         if not self.config.ready:
             LOG.info("Для настройки отправьте боту /id. Нужны переменные %s.", ", ".join(self.config.missing))
+        elif self.config.public:
+            LOG.info("Меню доступно всем, кто напишет боту в личный чат.")
         if self.config.mode == "business" and not bot.get("can_connect_to_business"):
             LOG.warning("Поддержка бизнес-аккаунта выключена в BotFather. Команда /id доступна.")
 

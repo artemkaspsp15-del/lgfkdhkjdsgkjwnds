@@ -114,7 +114,7 @@ def demo_slots(now):
     return slots
 
 
-def view(state, slots):
+def view(state, slots, public=False):
     step = state["step"]
     if step == "menu":
         text = "Чем могу вам помочь?"
@@ -140,6 +140,12 @@ def view(state, slots):
             ("ira", "Ирина", "ира", "к ирине", "мастер ирина"),
             ("any", "Любой свободный мастер", "любой", "без разницы"), MENU,
         ]
+    if step == "request-time":
+        return "На какой день и время вам удобно? Валерия проверит свободные окошки 🤍", [ADMIN, MENU]
+    if step == "admin-question":
+        return "Напишите ваш вопрос, и я передам его Валерии 🤍", [MENU]
+    if step == "request-contact":
+        return "Оставьте, пожалуйста, телефон для связи или ваш @username в Telegram.", [MENU]
     if step == "slots":
         available = [slot for slot in slots if not state.get("master") or slot["master"] == state["master"]]
         text = (
@@ -161,14 +167,19 @@ def view(state, slots):
             "Подскажите, пожалуйста, вам было бы актуально записаться в лист ожидания?"
         ), [("yes", "Да, запишите!", "да"), ("no", "Нет, не актуально", "нет"), MENU]
     if step == "wait-phone":
+        if public:
+            return "Хорошо! Отправьте, пожалуйста, номер телефона для связи.", [ADMIN, MENU]
         return (
             "Хорошо! Отправьте, пожалуйста, тестовый номер для связи. Например, +7 900 000-00-00."
         ), [ADMIN, MENU]
     if step == "wait-instagram":
-        return (
+        text = (
+            "Пришлите ник в Instagram или нажмите «Нет Instagram»."
+            if public else
             "И тестовый ник в Instagram, например @demo_studio. "
             "Если аккаунта нет, нажмите «Нет Instagram»."
-        ), [("skip", "Нет Instagram", "нет", "без инстаграма"), ADMIN, MENU]
+        )
+        return text, [("skip", "Нет Instagram", "нет", "без инстаграма"), ADMIN, MENU]
     if step == "declined":
         return (
             "Хорошо, поняла вас 🤍\n\nМожем ли мы предложить вам другие услуги студии?"
@@ -209,7 +220,7 @@ def prior_step(state):
         return {"step": "bio", "profile": profile} if profile else {"step": "menu"}
     if step in ("brows", "sets", "wait"):
         return {"step": "category", "profile": profile, "master": master}
-    if step == "slots":
+    if step in ("slots", "request-time"):
         parent = {"step": "master", "service": service}
         return dict(prior_step(parent), profile=profile, master=master) if profile and profile == master else parent
     if step == "master":
@@ -246,7 +257,8 @@ def normalize(value):
     )
 
 
-def advance(previous, slots, *, text="", action=None, revision=None, receipt=None):
+def advance(previous, slots, *, text="", action=None, revision=None, receipt=None,
+            public=False, has_username=False):
     if previous and previous["step"] == "handoff":
         return None
 
@@ -264,7 +276,7 @@ def advance(previous, slots, *, text="", action=None, revision=None, receipt=Non
         ):
             snapshot = {key: value for key, value in previous.items() if key not in ("history", "rev")}
             state["history"] = [*history[-11:], snapshot]
-        prompt, choices = view(state, slots)
+        prompt, choices = view(state, slots, public)
         buttons = [*extra, *choices]
         if state["history"]:
             buttons.insert(buttons.index(MENU) if MENU in buttons else len(buttons), BACK)
@@ -280,12 +292,26 @@ def advance(previous, slots, *, text="", action=None, revision=None, receipt=Non
             "master": slot.get("master") or state.get("master"), "slot": slot.get("label"),
         })
 
+    def submit_request(contact=None):
+        if not (has_username or contact):
+            return show("request-contact")
+        requested_time = state.get("requested_time")
+        reason = "Запрос на запись" if requested_time else "Вопрос для администратора"
+        reply = (
+            "Передала заявку Валерии. Она проверит свободное время и свяжется с вами 🤍"
+            if requested_time else "Передала вопрос Валерии. Она свяжется с вами 🤍"
+        )
+        return show("handoff", reply, {
+            "reason": reason, "service": state.get("service"), "master": state.get("master"),
+            "requested_time": requested_time, "question": state.get("question"), "contact": contact,
+        })
+
     if not previous:
         return show("menu") if not action else None
 
     message = text.strip()
     normalized = normalize(message)
-    _, choices = view(previous, slots)
+    _, choices = view(previous, slots, public)
     if history:
         choices = [*choices, BACK]
     if action:
@@ -302,6 +328,10 @@ def advance(previous, slots, *, text="", action=None, revision=None, receipt=Non
         state = dict(history[-1], rev=new_revision, history=history[:-1])
         return show(state["step"])
     if action == "admin":
+        if public:
+            state.pop("requested_time", None)
+            state.pop("question", None)
+            return show("admin-question")
         return handoff(
             "Вызов администратора",
             "Хорошо! В скором времени администратор Валерия подключится к чату 🤍\n\nКакой у вас вопрос?",
@@ -330,13 +360,25 @@ def advance(previous, slots, *, text="", action=None, revision=None, receipt=Non
             index = int(action[3:])
             service = f"СЕТ {index} · {SETS[index - 1]}"
         state["service"] = service
-        return show("slots" if state.get("master") else "master")
+        schedule_step = "request-time" if public else "slots"
+        return show(schedule_step if state.get("master") else "master")
     if previous["step"] == "master" and action:
         if action == "any":
             state.pop("master", None)
         else:
             state["master"] = action
-        return show("slots")
+        return show("request-time" if public else "slots")
+    if previous["step"] in ("request-time", "admin-question") and message:
+        field = "requested_time" if previous["step"] == "request-time" else "question"
+        state[field] = message
+        return submit_request()
+    if previous["step"] == "request-contact":
+        phone = re.sub(r"[\s()-]", "", message)
+        if re.fullmatch(r"\+?[0-9]{10,15}", phone):
+            return submit_request(phone)
+        if re.fullmatch(r"@[a-zA-Z0-9_]{5,32}", message):
+            return submit_request(message)
+        return show("request-contact", "Проверьте, пожалуйста, телефон или отправьте Telegram @username.")
     if action == "no-time":
         return handoff(
             "Нужно подобрать другое время",
@@ -380,6 +422,9 @@ def event_text(event):
         lines.append(f"Процедура — {event['service']}")
     if event.get("master"):
         lines.append(f"Мастер — {MASTERS[event['master']]['name']}")
-    fields = (("slot", "Окошко"), ("phone", "Телефон"), ("instagram", "Instagram"))
+    fields = (
+        ("slot", "Окошко"), ("requested_time", "Желаемое время"), ("question", "Вопрос"),
+        ("contact", "Контакт"), ("phone", "Телефон"), ("instagram", "Instagram"),
+    )
     lines.extend(f"{label} — {event[key]}" for key, label in fields if event.get(key))
     return "\n".join(lines)
