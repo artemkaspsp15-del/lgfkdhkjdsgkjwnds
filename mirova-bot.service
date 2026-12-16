@@ -1,0 +1,24 @@
+[Unit]
+Description=mirova.studio Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mirova
+Group=mirova
+WorkingDirectory=/opt/mirova_bot
+ExecStart=/usr/bin/python3 -Bu /opt/mirova_bot/main.py
+Environment=DATA_DIR=/var/lib/mirova-bot
+StateDirectory=mirova-bot
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
